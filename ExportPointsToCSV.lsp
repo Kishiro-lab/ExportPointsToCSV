@@ -95,6 +95,9 @@
   (if pList-with-bulge (mapcar 'car pList-with-bulge) nil)
 )
 
+;; グローバル変数を定義 (初期値は nil)
+(setq *lastSavedDir* nil)
+
 ;;; ================================================================
 ;;; Main Command
 ;;; ================================================================
@@ -191,11 +194,31 @@ Select objects to get layer/text for filename and to export coordinates.")
   (princ (strcat "
 New base point (UCS): " (rtos (car base-point-ucs) 2 3) ", " (rtos (cadr base-point-ucs) 2 3)))
 
+
   ;; --- Write to CSV file ---
-  (setq outFile (getfiled "Save CSV (relative coords from new base point)" defaultFileName "csv" 1))
+  
+  ;; getfiledの初期ディレクトリを決定
+  (setq initialDir "")
+
+  (if *lastSavedDir*
+    ;; 最後に保存したディレクトリがあればそれを使用
+    (setq initialDir *lastSavedDir*)
+    ;; なければ、現在のCADファイルのあるディレクトリを使用
+    (setq initialDir (getvar "dwgprefix")))
+  
+  ;; initialDirの末尾にパス区切り文字を追加
+  ;; 例: "C:\\Users\\Desktop" -> "C:\\Users\\Desktop\\"
+  (if (not (= (substr initialDir (strlen initialDir) 1) "\\"))
+      (setq initialDir (strcat initialDir "\\")))
+
+  (setq outFile (getfiled "Save CSV (relative coords from new base point)"
+                          (strcat initialDir defaultFileName) "csv" 1))
 
   (if (null outFile)
     (progn (alert "File not selected. Aborting.") (exit)))
+  
+  ;; 保存したパスからディレクトリ部分を抽出し、グローバル変数に格納
+  (setq *lastSavedDir* (vl-filename-directory outFile))
 
   (setq obj (open outFile "w"))
   (write-line "No.,X(mm),Y(mm),Z(mm),Bulge,X(m),Y(m),Z(m),Type,Handle,EntityName" obj)
