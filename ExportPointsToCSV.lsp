@@ -1,165 +1,262 @@
-(defun c:ExportPointsToCSV (/ outFile selSet objType pList obj ent pointCount entData ptX ptY ptZ
-                                            ucsPoint ; trans関数によるUCS変換後の点
-                                            ptXM ptYM ptZM ; メートル単位の座標
-                                            entHandle entName vlaObj
-                                            currentBulgeValue ; 現在の点の膨らみ値
+;;; ================================================================
+;;; Helper Functions
+;;; ================================================================
+
+;;; clean-for-filename (Robust Version)
+;;; Replaces characters that are invalid for filenames with a hyphen.
+(defun clean-for-filename (str / new-str char-list invalid-char-codes char-code)
+  ;; Invalid char codes for / \ : * ? " < > | ; =
+  (setq invalid-char-codes (list 47 92 58 42 63 34 60 62 124 59 61))
+  (setq new-str "")
+  (if (and str (= (type str) 'STR))
+    (progn
+      (setq char-list (vl-string->list str))
+      (foreach char-code char-list
+        (if (member char-code invalid-char-codes)
+          (setq new-str (strcat new-str "-"))
+          (setq new-str (strcat new-str (chr char-code)))
+        )
+      )
+      new-str
+    )
+    ""
+  )
+)
+
+;;; is-wcs-polyline-clockwise-p
+;;; Determines if a list of WCS points is clockwise (evaluated on the XY plane).
+(defun is-wcs-polyline-clockwise-p (wcs_points / area n i p1 p2)
+  (setq area 0.0 n (length wcs_points))
+  (if (< n 3) nil
+    (progn
+      (setq i 0)
+      (repeat n
+        (setq p1 (nth i wcs_points) p2 (nth (rem (1+ i) n) wcs_points))
+        (setq area (+ area (- (* (car p1) (cadr p2)) (* (car p2) (cadr p1)))))
+        (setq i (1+ i)))
+      (< area 0.0)
+    )
+  )
+)
+
+;;; reverse-polyline-data
+;;; Reverses a list of polyline vertices ((point bulge) pairs) and adjusts bulge values.
+(defun reverse-polyline-data (pList / reversed-points bulges rev-bulges shifted-bulges new-bulges)
+  (setq reversed-points (reverse (mapcar 'car pList)))
+  (setq bulges (mapcar 'cadr pList))
+  (setq rev-bulges (reverse bulges))
+  (setq shifted-bulges (append (cdr rev-bulges) (list (car rev-bulges))))
+  (setq new-bulges (mapcar '- shifted-bulges))
+  (mapcar 'list reversed-points new-bulges)
+)
+
+;;; get-polyline-vertices
+;;; Gets the vertices and the bulge of the segment starting at that vertex.
+(defun get-polyline-vertices (entData / verticesWithBulge currentPoint currentBulge)
+  (setq verticesWithBulge nil currentPoint nil currentBulge 0.0)
+  (foreach item entData
+    (cond
+      ((= (car item) 10)
+       (if (and currentPoint (listp currentPoint))
+         (setq verticesWithBulge (cons (list currentPoint currentBulge) verticesWithBulge)))
+       (setq currentPoint (cdr item) currentBulge 0.0))
+      ((= (car item) 42) (setq currentBulge (cdr item)))
+    )
+  )
+  (if (and currentPoint (listp currentPoint))
+    (setq verticesWithBulge (cons (list currentPoint currentBulge) verticesWithBulge)))
+  (reverse verticesWithBulge)
+)
+
+;;; get-other-object-vertices
+;;; Extracts vertices from non-polyline objects and returns them in the same list format.
+(defun get-other-object-vertices (entData objType / pList)
+  (setq pList nil)
+  (cond
+    ((= objType "LINE")
+     (let ((start_pt (cdr (assoc 10 entData))) (end_pt (cdr (assoc 11 entData))))
+       (if (and (listp start_pt) (listp end_pt))
+         (setq pList (list (list start_pt 0.0) (list end_pt 0.0))))))
+    ((or (= objType "CIRCLE") (= objType "ARC") (= objType "POINT") (= objType "INSERT"))
+     (let ((center_pt (cdr (assoc 10 entData))))
+       (if (listp center_pt) (setq pList (list (list center_pt 0.0)))))))
+  pList
+)
+
+;;; get-all-vertices-wcs
+;;; Extracts only the WCS vertex list from any object type for calculating the base point.
+(defun get-all-vertices-wcs (entData objType / pList-with-bulge)
+  (setq pList-with-bulge
+    (cond
+      ((or (= objType "LWPOLYLINE") (= objType "POLYLINE")) (get-polyline-vertices entData))
+      (t (get-other-object-vertices entData objType))
+    )
+  )
+  (if pList-with-bulge (mapcar 'car pList-with-bulge) nil)
+)
+
+;;; ================================================================
+;;; Main Command
+;;; ================================================================
+(defun c:ExportPointsToCSV (/ selSet outFile base-point-ucs
+                                            all-wcs-points min-sum pt-sum ucs-pt wcs-pt
+                                            obj ent entData objType pList pointCount i
+                                            is-closed wcs-points-for-check
+                                            ; Variables for filename generation
+                                            polylineLayer textContentsList defaultFileName text-content tempName
+                                            ; Variables for geometry filtering
+                                            geomSelSet validGeomTypes
                                            )
-  ;; VL-拡張関数をロードする
   (vl-load-com)
 
-  ;; CSVファイル名とパスを設定
-  (setq outFile (getfiled "CSVファイルを保存 (UCS座標)" (getvar "dwgprefix") "csv" 1))
-
-  ;; ファイルが選択されなかった場合は終了
-  (if (null outFile)
-    (progn
-      (alert "ファイルが選択されませんでした。処理を中断します。")
-      (exit)
-    )
-  )
-
-  ;; ユーザーにオブジェクトを選択させる
-  (princ "\nUCSの座標を抽出するオブジェクトを選択してください。")
+  (princ "
+Select objects to get layer/text for filename and to export coordinates.")
   (setq selSet (ssget))
 
-  ;; オブジェクトが選択されなかった場合は終了
   (if (null selSet)
-    (progn
-      (alert "オブジェクトが選択されませんでした。処理を中断します。")
-      (exit)
-    )
-  )
+    (progn (alert "No objects selected. Aborting.") (exit)))
 
-  ;; CSVファイルを開く
+  ;; --- Generate Default Filename (Robust Version) ---
+  (setq polylineLayer nil)
+  (setq textContentsList nil)
+  (setq i -1)
+  (while (< (setq i (1+ i)) (sslength selSet))
+    (setq ent (ssname selSet i))
+    (setq entData (entget ent))
+    (setq objType (cdr (assoc 0 entData)))
+
+    (if (and (not polylineLayer) (or (= objType "LWPOLYLINE") (= objType "POLYLINE")))
+      (setq polylineLayer (cdr (assoc 8 entData))))
+
+    (if (or (= objType "TEXT") (= objType "MTEXT"))
+      (progn
+        (setq text-content (cdr (assoc 1 entData)))
+        (if (and text-content (> (strlen text-content) 0))
+          (setq textContentsList (cons text-content textContentsList))))))
+  (setq textContentsList (reverse textContentsList))
+
+  ;; Assemble the filename
+  (setq defaultFileName "")
+  (setq tempName "")
+
+  (if (and polylineLayer (> (strlen polylineLayer) 0))
+    (setq defaultFileName (clean-for-filename polylineLayer)))
+
+  (if textContentsList
+    (foreach txt textContentsList
+      (setq tempName (clean-for-filename txt))
+      (if (> (strlen tempName) 0)
+        (if (> (strlen defaultFileName) 0)
+          (setq defaultFileName (strcat defaultFileName "_" tempName))
+          (setq defaultFileName tempName)))))
+
+  (if (= (strlen defaultFileName) 0)
+    (setq defaultFileName "Export"))
+
+  ;; --- Filter for geometric objects only ---
+  (setq validGeomTypes '("LINE" "LWPOLYLINE" "POLYLINE" "CIRCLE" "ARC" "POINT" "INSERT"))
+  (setq geomSelSet (ssadd))
+  (setq i -1)
+  (while (< (setq i (1+ i)) (sslength selSet))
+    (setq ent (ssname selSet i))
+    (setq entData (entget ent))
+    (if (member (cdr (assoc 0 entData)) validGeomTypes)
+      (ssadd ent geomSelSet)))
+
+  (if (= (sslength geomSelSet) 0)
+    (progn (alert "No geometric objects selected for export.") (exit)))
+
+  ;; --- Calculate Base Point (using geomSelSet) ---
+  (setq all-wcs-points nil)
+  (setq i -1)
+  (while (< (setq i (1+ i)) (sslength geomSelSet))
+    (setq ent (ssname geomSelSet i))
+    (setq entData (entget ent))
+    (setq objType (cdr (assoc 0 entData)))
+    (setq pList (get-all-vertices-wcs entData objType))
+    (if pList (setq all-wcs-points (append pList all-wcs-points))))
+
+  (if (null all-wcs-points)
+    (progn (alert "Could not find any objects with valid vertices.") (exit)))
+
+  (setq min-sum nil base-point-ucs nil)
+  (foreach wcs-pt all-wcs-points
+    (setq ucs-pt (trans wcs-pt 0 1))
+    (setq pt-sum (+ (car ucs-pt) (cadr ucs-pt)))
+    (if (or (null min-sum) (< pt-sum min-sum))
+      (setq min-sum pt-sum base-point-ucs ucs-pt)))
+
+  (if (null base-point-ucs)
+    (progn (alert "Could not calculate a base point. Aborting.") (exit)))
+  (princ (strcat "
+New base point (UCS): " (rtos (car base-point-ucs) 2 3) ", " (rtos (cadr base-point-ucs) 2 3)))
+
+  ;; --- Write to CSV file ---
+  (setq outFile (getfiled "Save CSV (relative coords from new base point)" defaultFileName "csv" 1))
+
+  (if (null outFile)
+    (progn (alert "File not selected. Aborting.") (exit)))
+
   (setq obj (open outFile "w"))
-
-  ;; ヘッダー行を書き込む - Bulge列を追加
   (write-line "No.,X(mm),Y(mm),Z(mm),Bulge,X(m),Y(m),Z(m),Type,Handle,EntityName" obj)
 
-  ;; 選択セット内の各オブジェクトを処理
   (setq pointCount 0)
-  (setq i -1) ; 選択セットのインデックス用
-  (while (< (setq i (1+ i)) (sslength selSet))
-    (setq ent (ssname selSet i)) ; 選択セットからエンティティ名を取得
-    (setq entData (entget ent)) ; エンティティのデータリストを取得
-    (setq objType (cdr (assoc 0 entData))) ; オブジェクトタイプを取得
-    (setq entHandle (cdr (assoc 5 entData))) ; オブジェクトのハンドルを取得 (グループコード5)
-
-    ;; エンティティ名 (VLAオブジェクト名) を取得
-    (setq entName "") ; デフォルトは空文字列
-    (setq vlaObj (vlax-ename->vla-object ent)) ; VLAオブジェクトに変換
+  (setq i -1)
+  (while (< (setq i (1+ i)) (sslength geomSelSet))
+    (setq ent (ssname geomSelSet i))
+    (setq entData (entget ent))
+    (setq objType (cdr (assoc 0 entData)))
+    (setq entHandle (cdr (assoc 5 entData)))
+    (setq entName "")
+    (setq vlaObj (vlax-ename->vla-object ent))
     (if (and vlaObj (vlax-property-available-p vlaObj 'ObjectName))
-      (setq entName (vlax-get-property vlaObj 'ObjectName))
-    )
+      (setq entName (vlax-get-property vlaObj 'ObjectName)))
 
-    (setq pList nil) ; 点のリストを初期化 (各エンティティごとにリセット)
+    (setq pList nil)
+    (if (or (= objType "LWPOLYLINE") (= objType "POLYLINE"))
+      (progn
+        (setq pList (get-polyline-vertices entData))
+        (if pList
+          (progn
+            (setq wcs-points-for-check (mapcar 'car pList))
+            (if (is-wcs-polyline-clockwise-p wcs-points-for-check)
+              (progn
+                (princ (strcat "
+Info: Polyline " entHandle " is clockwise. Reversing."))
+                (setq pList (reverse-polyline-data pList)))))))
+      (setq pList (get-other-object-vertices entData objType)))
 
-    (cond
-      ((= objType "LINE")
-       (setq start_pt (cdr (assoc 10 entData)))
-       (setq end_pt (cdr (assoc 11 entData)))
-       (if (and (listp start_pt) (listp end_pt)) ; 座標がリストであることを確認
-         (setq pList (list (list start_pt 0.0) (list end_pt 0.0))) ; 点と膨らみ0.0のペアで格納
-         (princ (strcat "\n警告: LINEオブジェクト " entHandle " の開始点または終了点が見つからないか、不正です。スキップします。\n"))
-       )
-      )
-      ((or (= objType "CIRCLE") (= objType "ARC") (= objType "POINT") (= objType "INSERT"))
-       (setq center_pt (cdr (assoc 10 entData)))
-       (if (listp center_pt) ; 座標がリストであることを確認
-         (setq pList (list (list center_pt 0.0))) ; 点と膨らみ0.0のペアで格納
-         (princ (strcat "\n警告: " objType "オブジェクト " entHandle " の中心点/挿入点が見つからないか、不正です。スキップします。\n"))
-       )
-      )
-      ((or (= objType "LWPOLYLINE") (= objType "POLYLINE"))
-       ;; get-polyline-vertices 関数内で nil チェックを行う
-       (setq pList (get-polyline-vertices entData))
-       (if (not pList)
-         (princ (strcat "\n警告: " objType "オブジェクト " entHandle " の頂点が見つかりません。スキップします。\n"))
-       )
-      )
-    )
-
-    ;; 取得したWCS座標の点をUCS座標に変換し、メートル単位に変換してCSVに書き込む
-    ;; pListが空ではなく、かつ nil を含まないことを確認
     (if (and pList (not (member nil pList)))
-      (foreach pointAndBulge pList ; pListの要素は (wcs_point bulge_value) の形式
-        (setq wcsPoint (car pointAndBulge)) ; 実際のWCS座標点
-        (setq currentBulgeValue (cadr pointAndBulge)) ; この点から始まるセグメントの膨らみ
-
+      (foreach pointAndBulge pList
+        (setq wcsPoint (car pointAndBulge))
+        (setq currentBulgeValue (cadr pointAndBulge))
         (setq pointCount (1+ pointCount))
-
-        ;; WCS座標を現在のUCS座標に変換
-        (setq ucsPoint (trans wcsPoint 0 1)) ; (trans 点 WCSからUCSへ)
-
-        (setq ptX (car ucsPoint))
-        (setq ptY (cadr ucsPoint))
-        (setq ptZ (caddr ucsPoint))
-
-        ;; ミリメートルからメートルに変換
-        (setq ptXM (/ ptX 1000.0))
-        (setq ptYM (/ ptY 1000.0))
-        (setq ptZM (/ ptZ 1000.0))
-
-
+        (setq ucsPoint (trans wcsPoint 0 1))
+        (setq relX (- (car ucsPoint) (car base-point-ucs)))
+        (setq relY (- (cadr ucsPoint) (cadr base-point-ucs)))
+        (setq relZ (- (caddr ucsPoint) (caddr base-point-ucs)))
+        (setq ptXM (/ relX 1000.0))
+        (setq ptYM (/ relY 1000.0))
+        (setq ptZM (/ relZ 1000.0))
         (write-line
           (strcat
             (itoa pointCount) ","
-            (rtos ptX 2 8) "," ; UCSミリメートル X座標
-            (rtos ptY 2 8) "," ; UCSミリメートル Y座標
-            (rtos ptZ 2 8) "," ; UCSミリメートル Z座標
-            (rtos currentBulgeValue 2 8) "," ; 膨らみ (新しい列)
-            (rtos ptXM 2 8) "," ; UCSメートル X座標
-            (rtos ptYM 2 8) "," ; UCSメートル Y座標
-            (rtos ptZM 2 8) "," ; UCSメートル Z座標
-            objType ","       ; オブジェクトタイプ
-            entHandle ","     ; オブジェクトハンドル
-            entName           ; エンティティ名 (最後にカンマなし)
+            (rtos relX 2 8) "," (rtos relY 2 8) "," (rtos relZ 2 8) ","
+            (rtos currentBulgeValue 2 8) ","
+            (rtos ptXM 2 8) "," (rtos ptYM 2 8) "," (rtos ptZM 2 8) ","
+            objType "," entHandle "," entName
           )
           obj
-        )
-      ) ; end foreach
-      (progn
-        ;; pListが空であるか、nilを含む場合
-        (princ (strcat "\n警告: オブジェクト " entHandle " (" objType ") から有効な座標を抽出できませんでした。このオブジェクトはスキップされます。\n"))
-      )
-    ) ; end if pList
-  ) ; end while
+        ))
+      (princ (strcat "
+Warning: Could not extract valid coordinates from object " entHandle " (" objType "). Skipping.
+"))))
 
-  ;; CSVファイルを閉じる
   (close obj)
-
-  (alert (strcat "UCS座標(mm/m)とオブジェクト情報が " outFile " に書き出されました。"))
+  (alert (strcat "Relative coordinates (mm/m) and object info were written to " outFile "."))
   (princ)
 )
 
-;; ポリラインの頂点と、その頂点から始まるセグメントの膨らみを取得するヘルパー関数
-;; 戻り値: ((WCS点1 膨らみ1) (WCS点2 膨らみ2) ...) の形式のリスト
-;; 膨らみがない場合は 0.0 が格納される
-(defun get-polyline-vertices (entData / verticesWithBulge currentPoint currentBulge)
-  (setq verticesWithBulge nil)
-  (setq currentPoint nil)
-  (setq currentBulge 0.0) ; デフォルトの膨らみ値
-
-  ;; LWPOLYLINE の entData は (10 . point) と (42 . bulge) が交互に現れる
-  (foreach item entData
-    (cond
-      ((= (car item) 10) ; グループコード10は頂点座標
-       ;; 前の点があれば、それと前の膨らみを結果リストに追加
-       (if (and currentPoint (listp currentPoint))
-         (setq verticesWithBulge (cons (list currentPoint currentBulge) verticesWithBulge))
-       )
-       ;; 新しい点をセットし、膨らみはリセット
-       (setq currentPoint (cdr item))
-       (setq currentBulge 0.0) ; 次の膨らみが見つかるまでリセット
-      )
-      ((= (car item) 42) ; グループコード42は膨らみ
-       (setq currentBulge (cdr item))
-      )
-    )
-  )
-  ;; ループ終了後に最後の点を追加
-  (if (and currentPoint (listp currentPoint))
-    (setq verticesWithBulge (cons (list currentPoint currentBulge) verticesWithBulge))
-  )
-  (reverse verticesWithBulge) ; 順序を元に戻す
-)
+(princ "
+ExportPointsToCSV.lsp loaded. Command: ExportPointsToCSV")
+(princ)
