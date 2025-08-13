@@ -1,2 +1,0 @@
-npx @google/gemini-cli@v0.1.18
-
