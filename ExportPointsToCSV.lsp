@@ -95,8 +95,146 @@
   (if pList-with-bulge (mapcar 'car pList-with-bulge) nil)
 )
 
-;; グローバル変数を定義 (初期値は nil)
-(setq *lastSavedDir* nil)
+;; The default is kept in AutoCAD's environment so it survives reloads/restarts.
+(setq *defaultReportName* (getenv "ExportPointsToCSV_DefaultReport"))
+
+;;; ================================================================
+;;; Ryokuchi Manager folder integration
+;;; ================================================================
+
+(defun path-join (left right)
+  (if (= (substr left (strlen left) 1) "\\")
+    (strcat left right)
+    (strcat left "\\" right))
+)
+
+(defun read-text-file (path / file line result)
+  (setq result "")
+  (if (setq file (open path "r"))
+    (progn
+      (while (setq line (read-line file))
+        (setq result (strcat result line "\n")))
+      (close file)
+      result)
+    nil)
+)
+
+(defun string-replace-all (new old text / position)
+  (setq position 0)
+  (while (setq position (vl-string-search old text position))
+    (setq text (vl-string-subst new old text position))
+    (setq position (+ position (strlen new))))
+  text
+)
+
+;;; Reads the string value of a simple JSON property. This is sufficient for
+;;; Ryokuchi Manager's generated config.json (paths contain escaped backslashes).
+(defun json-string-value (json property / key keyPos colonPos quotePos endPos value)
+  (setq key (strcat "\"" property "\""))
+  (if (and json (setq keyPos (vl-string-search key json)))
+    (if (setq colonPos (vl-string-search ":" json (+ keyPos (strlen key))))
+      (if (setq quotePos (vl-string-search "\"" json (1+ colonPos)))
+        (if (setq endPos (vl-string-search "\"" json (1+ quotePos)))
+          (progn
+            (setq value (substr json (+ quotePos 2) (- endPos quotePos 1)))
+            (setq value (string-replace-all "\\" "\\\\" value))
+            (string-replace-all "/" "\\/" value))))))
+)
+
+(defun ryokuchi-config-path (/ overridePath localPath legacyPath)
+  (setq overridePath (getenv "RYOKUCHI_CONFIG_DIR"))
+  (setq localPath
+    (path-join (path-join (getenv "LOCALAPPDATA") "RyokuchiManager") "config.json"))
+  (setq legacyPath
+    (path-join (path-join (getenv "APPDATA") "RyokuchiManager") "config.json"))
+  (cond
+    ((and overridePath (findfile (path-join overridePath "config.json")))
+     (path-join overridePath "config.json"))
+    ((findfile localPath) localPath)
+    ((findfile legacyPath) legacyPath)
+    (t nil))
+)
+
+(defun ryokuchi-root-directory (/ configPath configText)
+  (if (setq configPath (ryokuchi-config-path))
+    (progn
+      (setq configText (read-text-file configPath))
+      (json-string-value configText "ryokuchi_root_directory")))
+)
+
+(defun report-root-directory (/ root diagrams legacy)
+  (if (setq root (ryokuchi-root-directory))
+    (progn
+      (setq diagrams (path-join root "diagrams"))
+      (setq legacy (path-join root "求積図"))
+      (cond
+        ((vl-file-directory-p diagrams) diagrams)
+        ((vl-file-directory-p legacy) legacy)
+        (t diagrams))))
+)
+
+(defun report-names (/ reportRoot entries names entry)
+  (setq names nil)
+  (if (and (setq reportRoot (report-root-directory))
+           (vl-file-directory-p reportRoot))
+    (progn
+      (setq entries (vl-directory-files reportRoot nil -1))
+      (foreach entry entries
+        (if (and (/= entry ".") (/= entry "..")
+                 (vl-file-directory-p (path-join reportRoot entry)))
+          (setq names (cons entry names))))
+      (vl-sort names '(lambda (a b) (< (strcase a) (strcase b))))))
+)
+
+(defun report-number (name names / index found)
+  (setq index 1 found nil)
+  (foreach item names
+    (if (= item name) (setq found index))
+    (setq index (1+ index)))
+  found
+)
+
+(defun choose-report (promptText / names defaultNo index choice)
+  (setq names (report-names))
+  (if names
+    (progn
+      (setq defaultNo (report-number *defaultReportName* names))
+      (if (null defaultNo) (setq defaultNo 1))
+      (princ "\nRegistered report folders:")
+      (setq index 1)
+      (foreach name names
+        (princ (strcat "\n  " (itoa index) ": " name
+                       (if (= index defaultNo) "  [default]" "")))
+        (setq index (1+ index)))
+      (initget 6)
+      (setq choice
+        (getint (strcat "\n" promptText " <" (itoa defaultNo) ">: ")))
+      (if (null choice) (setq choice defaultNo))
+      (if (<= choice (length names))
+        (nth (1- choice) names)
+        (progn (alert "The selected report number does not exist.") nil)))
+    (progn
+      (alert
+        "No report folders were found. Check Ryokuchi Manager's root setting and register a report first.")
+      nil))
+)
+
+(defun report-csv-directory (reportName / csvDir)
+  (setq csvDir
+    (path-join (path-join (report-root-directory) reportName) "csv"))
+  (if (not (vl-file-directory-p csvDir)) (vl-mkdir csvDir))
+  csvDir
+)
+
+(defun c:SetDefaultCSVReport (/ reportName)
+  (vl-load-com)
+  (if (setq reportName (choose-report "Select the default report number"))
+    (progn
+      (setq *defaultReportName* reportName)
+      (setenv "ExportPointsToCSV_DefaultReport" reportName)
+      (princ (strcat "\nDefault CSV report: " reportName))))
+  (princ)
+)
 
 ;;; ================================================================
 ;;; Main Command
@@ -109,6 +247,8 @@
                                             polylineLayer textContentsList defaultFileName text-content tempName
                                             ; Variables for geometry filtering
                                             geomSelSet validGeomTypes
+                                            ; Variables for report destination
+                                            initialDir selectedReport
                                            )
   (vl-load-com)
 
@@ -197,14 +337,15 @@ New base point (UCS): " (rtos (car base-point-ucs) 2 3) ", " (rtos (cadr base-po
 
   ;; --- Write to CSV file ---
   
-  ;; getfiledの初期ディレクトリを決定
-  (setq initialDir "")
-
-  (if *lastSavedDir*
-    ;; 最後に保存したディレクトリがあればそれを使用
-    (setq initialDir *lastSavedDir*)
-    ;; なければ、現在のCADファイルのあるディレクトリを使用
-    (setq initialDir (getvar "dwgprefix")))
+  ;; Choose the Ryokuchi Manager report. Enter accepts the displayed default.
+  (setq selectedReport (choose-report "Select the destination report number"))
+  (if (null selectedReport)
+    (progn (alert "Destination report not selected. Aborting.") (exit)))
+  (if (null *defaultReportName*)
+    (progn
+      (setq *defaultReportName* selectedReport)
+      (setenv "ExportPointsToCSV_DefaultReport" selectedReport)))
+  (setq initialDir (report-csv-directory selectedReport))
   
   ;; initialDirの末尾にパス区切り文字を追加
   ;; 例: "C:\\Users\\Desktop" -> "C:\\Users\\Desktop\\"
@@ -217,9 +358,6 @@ New base point (UCS): " (rtos (car base-point-ucs) 2 3) ", " (rtos (cadr base-po
   (if (null outFile)
     (progn (alert "File not selected. Aborting.") (exit)))
   
-  ;; 保存したパスからディレクトリ部分を抽出し、グローバル変数に格納
-  (setq *lastSavedDir* (vl-filename-directory outFile))
-
   (setq obj (open outFile "w"))
   (write-line "No.,X(mm),Y(mm),Z(mm),Bulge,X(m),Y(m),Z(m),Type,Handle,EntityName" obj)
 
@@ -281,5 +419,5 @@ Warning: Could not extract valid coordinates from object " entHandle " (" objTyp
 )
 
 (princ "
-ExportPointsToCSV.lsp loaded. Command: ExportPointsToCSV")
+ExportPointsToCSV.lsp loaded. Commands: ExportPointsToCSV, SetDefaultCSVReport")
 (princ)
