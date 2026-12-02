@@ -110,7 +110,9 @@
 
 (defun read-text-file (path / file line result)
   (setq result "")
-  (if (setq file (open path "r"))
+  (if (setq file (if (= (getvar "LISPSYS") 0)
+                  (open path "r")
+                  (open path "r" "utf8")))
     (progn
       (while (setq line (read-line file))
         (setq result (strcat result line "\n")))
@@ -129,14 +131,16 @@
 
 ;;; Reads the string value of a simple JSON property. This is sufficient for
 ;;; Ryokuchi Manager's generated config.json (paths contain escaped backslashes).
-(defun json-string-value (json property / key keyPos colonPos quotePos endPos value)
+(defun json-string-value (json property / key keyPos colonPos tail endPos value)
   (setq key (strcat "\"" property "\""))
   (if (and json (setq keyPos (vl-string-search key json)))
     (if (setq colonPos (vl-string-search ":" json (+ keyPos (strlen key))))
-      (if (setq quotePos (vl-string-search "\"" json (1+ colonPos)))
-        (if (setq endPos (vl-string-search "\"" json (1+ quotePos)))
+      (progn
+        (setq tail (vl-string-left-trim " \t\r\n" (substr json (+ colonPos 2))))
+        (if (and (= (substr tail 1 1) "\"")
+                 (setq endPos (vl-string-search "\"" tail 1)))
           (progn
-            (setq value (substr json (+ quotePos 2) (- endPos quotePos 1)))
+            (setq value (substr tail 2 (1- endPos)))
             (setq value (string-replace-all "\\" "\\\\" value))
             (string-replace-all "/" "\\/" value))))))
 )
@@ -186,7 +190,7 @@
       (vl-sort names '(lambda (a b) (< (strcase a) (strcase b))))))
 )
 
-(defun report-number (name names / index found)
+(defun report-number (name names / index found item)
   (setq index 1 found nil)
   (foreach item names
     (if (= item name) (setq found index))
@@ -194,12 +198,17 @@
   found
 )
 
-(defun choose-report (promptText / names defaultNo index choice)
-  (setq names (report-names))
+(defun report-default-number (preferredName names / number)
+  (cond
+    ((setq number (report-number preferredName names)) number)
+    ((setq number (report-number *defaultReportName* names)) number)
+    (t 1))
+)
+
+(defun choose-report (promptText names preferredName / defaultNo index choice name)
   (if names
     (progn
-      (setq defaultNo (report-number *defaultReportName* names))
-      (if (null defaultNo) (setq defaultNo 1))
+      (setq defaultNo (report-default-number preferredName names))
       (princ "\nRegistered report folders:")
       (setq index 1)
       (foreach name names
@@ -228,7 +237,7 @@
 
 (defun c:SetDefaultCSVReport (/ reportName)
   (vl-load-com)
-  (if (setq reportName (choose-report "Select the default report number"))
+  (if (setq reportName (choose-report "Select the default report number" (report-names) nil))
     (progn
       (setq *defaultReportName* reportName)
       (setenv "ExportPointsToCSV_DefaultReport" reportName)
@@ -248,7 +257,7 @@
                                             ; Variables for geometry filtering
                                             geomSelSet validGeomTypes
                                             ; Variables for report destination
-                                            initialDir selectedReport
+                                            initialDir selectedReport configPath preferredReport names
                                            )
   (vl-load-com)
 
@@ -338,10 +347,14 @@ New base point (UCS): " (rtos (car base-point-ucs) 2 3) ", " (rtos (cadr base-po
   ;; --- Write to CSV file ---
   
   ;; Choose the Ryokuchi Manager report. Enter accepts the displayed default.
-  (setq selectedReport (choose-report "Select the destination report number"))
+  (if (setq configPath (ryokuchi-config-path))
+    (setq preferredReport
+      (json-string-value (read-text-file configPath) "ui_agreement_report_name")))
+  (setq names (report-names))
+  (setq selectedReport (choose-report "Select the destination report number" names preferredReport))
   (if (null selectedReport)
     (progn (alert "Destination report not selected. Aborting.") (exit)))
-  (if (null *defaultReportName*)
+  (if (and (null *defaultReportName*) (not (member preferredReport names)))
     (progn
       (setq *defaultReportName* selectedReport)
       (setenv "ExportPointsToCSV_DefaultReport" selectedReport)))
