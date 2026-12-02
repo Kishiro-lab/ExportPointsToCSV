@@ -432,5 +432,5 @@ Warning: Could not extract valid coordinates from object " entHandle " (" objTyp
 )
 
 (princ "
-ExportPointsToCSV.lsp loaded. Commands: ExportPointsToCSV, SetDefaultCSVReport")
+ExportPointsToCSV.lsp v1.0.0 loaded. Commands: ExportPointsToCSV, SetDefaultCSVReport")
 (princ)
